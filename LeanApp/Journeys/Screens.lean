@@ -32,6 +32,51 @@ def scrolled (f : Find) : UI Unit := do
 /-- The element, now. -/
 def here (f : Find) : UI Unit := waitFor f 0
 
+/-- The one booted simulator matching the runner's recorded runtime and model. Refuse ambiguity rather
+than changing another simulator's appearance. `device.json` is supplied by LeanNative's existing runner. -/
+def captureSimulator (device listed : Json) (requested : Option String := none) : Except String String := do
+  let runtime ← device.getObjValAs? String "runtime"
+  let kind ← device.getObjValAs? String "type"
+  let devices ← (← (← listed.getObjVal? "devices").getObjVal? runtime).getArr?
+  let candidates := devices.filter fun d =>
+    (d.getObjValAs? String "state").toOption == some "Booted" &&
+    (d.getObjValAs? String "deviceTypeIdentifier").toOption == some kind &&
+    requested.all (fun id => (d.getObjValAs? String "udid").toOption == some id ||
+      (d.getObjValAs? String "name").toOption == some id)
+  match candidates.toList with
+  | [d] => d.getObjValAs? String "udid"
+  | _ => .error s!"expected one booted capture simulator, found {candidates.size}"
+
+/-- Keep the gallery's original screenshot, plus real light/dark variants for the homepage. The fresh
+test wallet uses System appearance. Change only the test simulator, without navigating away from a
+sheet or losing its state, and restore its appearance even when a screenshot fails. Optional framing
+uses the existing scroll helper after the original shot. Headless stays as-is. -/
+def themedShot (name : String) (prepare : UI Unit := pure ()) : UI Unit := do
+  shot name
+  if (← read).mode == .wire then return
+  prepare
+  let some config ← IO.getEnv "WINNOW_UI_CONFIG" | failure "no UI fixture for themed capture"
+  let device ← field (← readJson config) "device"
+  let simctl (args : Array String) : IO String := do
+    let out ← IO.Process.output { cmd := "/usr/bin/xcrun", args := #["simctl"] ++ args }
+    if out.exitCode != 0 then failure s!"capture simctl: {out.stderr.trimAscii}"
+    return out.stdout.trimAscii.copy
+  let listed ← simctl #["list", "devices", "booted", "--json"]
+  let requested ← IO.getEnv "UI_SIMULATOR"
+  let id ← match Json.parse listed >>= (fun devices => captureSimulator device devices requested) with
+    | .ok id => pure id
+    | .error e => failure e
+  let previous ← simctl #["ui", id, "appearance"]
+  unless previous == "light" || previous == "dark" do failure s!"unknown appearance: {previous}"
+  try
+    for style in ["light", "dark"] do
+      discard <| simctl #["ui", id, "appearance", style]
+      pause 0.5
+      shot (name ++ "-" ++ style)
+  finally
+    discard <| simctl #["ui", id, "appearance", previous]
+    pause 0.5
+
 /-- The number a text shows ("1,000,000 sats" is 1000000). -/
 def amount (f : Find) : UI (Option Nat) := do return digits (← text f)
 
