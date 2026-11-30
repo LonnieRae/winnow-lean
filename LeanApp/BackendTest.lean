@@ -1607,7 +1607,7 @@ def devicesFlow (dir : String) (n : Node) : IO Unit := do
     discard <| b.createWallet .regtest d
     return (b, app)
   let publish (app : Real.CloudApp) : IO Unit :=
-    app.controller.update do
+    Real.CloudM.toIO <| app.controller.update do
       let bundle ← app.exportedBundle
       return { bundle, appState := some (← app.cloudAppState bundle).encoded }
   -- 1. Device A: the account, its first coin, its backup.
@@ -1991,7 +1991,7 @@ def headStartFlow (dir : String) (n : Node) : IO Unit := do
     b.startNetworking settings
     return (b, app, d)
   let publish (app : Real.CloudApp) : IO Unit :=
-    app.controller.update do
+    Real.CloudM.toIO <| app.controller.update do
       let bundle ← app.exportedBundle
       return { bundle, appState := some (← app.cloudAppState bundle).encoded }
   let synced (b : Backend) : IO Bool := do
@@ -2020,7 +2020,7 @@ def headStartFlow (dir : String) (n : Node) : IO Unit := do
   check "head start: the first device scans on" ((← synced a) && (← a.snapshot).1.balance == 50_000_000)
   publish appA
   -- the second looks at the other backups, then comes back
-  appB.follow.round
+  Real.CloudM.toIO appB.follow.round
   b.startNetworking settings
   check "head start: the second device is at the tip with the payment" ((← synced b) && (← b.snapshot).1.balance == 50_000_000)
     s!"{(← b.snapshot).1.balance}"
@@ -2072,7 +2072,11 @@ def anchorFlow (dir : String) (n : Node) : IO Unit := do
   let tip ← n.height
   let (b, bHome) ← phone "AnchorB"
   discard <| b.importBundle .regtest bHome backup
-  let (restored, _) ← syncUntil b 60_000 fun s p => s.nextScanHeight == tip + 1 && p == .synced
+  -- the import's own forward scan leaves the network's scan at the tip before any pass has checked the anchor,
+  -- and a pass of the loop it starts can hold `syncNow` off: the wait is for the wallet's own state, as the
+  -- waits above and below are, and not for a scan height that is already there
+  let (restored, _) ← syncUntil b 60_000 fun s p =>
+    s.nextScanHeight == tip + 1 && p == .synced && (history? s txid).all (·.height == 0)
   checkJournal "sync.anchorMismatch" ["fork", "walletID"] (fun f => (field f "fork").toNat?.any (· < fallen))
     "the restore goes back below the fallen block"
   check "anchor: the restored wallet holds no coin from a block this chain does not have"
