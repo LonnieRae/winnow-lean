@@ -47,6 +47,9 @@ def captureSimulator (device listed : Json) (requested : Option String := none) 
   | [d] => d.getObjValAs? String "udid"
   | _ => .error s!"expected one booted capture simulator, found {candidates.size}"
 
+/-- Cached UDID of the booted capture simulator for this shard run. -/
+private initialize captureSimUDID : IO.Ref (Option String) ← IO.mkRef none
+
 /-- Keep the gallery's original screenshot, plus real light/dark variants for the homepage. The fresh
 test wallet uses System appearance. Change only the test simulator, without navigating away from a
 sheet or losing its state, and restore its appearance even when a screenshot fails. Optional framing
@@ -55,27 +58,33 @@ def themedShot (name : String) (prepare : UI Unit := pure ()) : UI Unit := do
   shot name
   if (← read).mode == .wire then return
   prepare
-  let some config ← IO.getEnv "WINNOW_UI_CONFIG" | failure "no UI fixture for themed capture"
-  let device ← field (← readJson config) "device"
   let simctl (args : Array String) : IO String := do
     let out ← IO.Process.output { cmd := "/usr/bin/xcrun", args := #["simctl"] ++ args }
     if out.exitCode != 0 then failure s!"capture simctl: {out.stderr.trimAscii}"
     return out.stdout.trimAscii.copy
-  let listed ← simctl #["list", "devices", "booted", "--json"]
-  let requested ← IO.getEnv "UI_SIMULATOR"
-  let id ← match Json.parse listed >>= (fun devices => captureSimulator device devices requested) with
-    | .ok id => pure id
-    | .error e => failure e
+  let id ← match ← captureSimUDID.get with
+    | some cached => pure cached
+    | none =>
+      let some config ← IO.getEnv "WINNOW_UI_CONFIG" | failure "no UI fixture for themed capture"
+      let device ← field (← readJson config) "device"
+      let listed ← simctl #["list", "devices", "booted", "--json"]
+      let requested ← IO.getEnv "UI_SIMULATOR"
+      match Json.parse listed >>= (fun devices => captureSimulator device devices requested) with
+      | .ok id =>
+        captureSimUDID.set (some id)
+        pure id
+      | .error e => failure e
   let previous ← simctl #["ui", id, "appearance"]
   unless previous == "light" || previous == "dark" do failure s!"unknown appearance: {previous}"
+  let other := if previous == "light" then "dark" else "light"
+  shot (name ++ "-" ++ previous)
   try
-    for style in ["light", "dark"] do
-      discard <| simctl #["ui", id, "appearance", style]
-      pause 0.5
-      shot (name ++ "-" ++ style)
+    discard <| simctl #["ui", id, "appearance", other]
+    pause 0.35
+    shot (name ++ "-" ++ other)
   finally
     discard <| simctl #["ui", id, "appearance", previous]
-    pause 0.5
+    pause 0.25
 
 /-- The number a text shows ("1,000,000 sats" is 1000000). -/
 def amount (f : Find) : UI (Option Nat) := do return digits (← text f)
@@ -436,7 +445,8 @@ def setRecoveryDays (days : Nat) : UI Unit := do
   for _ in [0:5] do
     let now := (digits ((← delayText).splitOn " days").head!).getD 0
     if now ≤ days then break
-    if now ≤ days + 4 then tap dec (times := now - days) else press dec 16
+    let remaining := now - days
+    if remaining ≤ 4 then tap dec (times := remaining) else press dec (Float.ofNat (min 16 (max 4 (remaining / 10 + 2))))
   expectEq "the delay" (← delayText) s!"After about {days} days ({days * 144} blocks)"
 
 /-- Creates the account; its descriptor. -/
